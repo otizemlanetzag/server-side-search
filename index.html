@@ -27,13 +27,16 @@
     .result-link{color:inherit;text-decoration:none;display:block}
     .result-link:hover .result-title{text-decoration:underline}
     .terms-notice{max-width:760px;margin:14px auto 22px;text-align:center}
+    .footer-links{max-width:760px;margin:0 auto 28px;text-align:center}
+    .footer-links a{color:#705e49;text-decoration:none;margin:0 8px;font-size:14px}
+    .footer-links a:hover{text-decoration:underline}
     @media(max-width:480px){.container{margin:8px auto;padding:20px 14px}h1{font-size:23px}}
   </style>
 </head>
 <body>
   <main class="container">
     <h1>Sandstorm Search</h1>
-    <p id="status" class="status" role="status">Connecting to the search database…</p>
+    <p id="status" class="status" role="status">Enter a search term to begin.</p>
     <form id="searchForm">
       <input id="searchInput" type="search" placeholder="Type a search and press Enter…" aria-label="Search data" autocomplete="off">
     </form>
@@ -44,32 +47,18 @@
     <button id="loadMore" type="button">Load more</button>
   </main>
   <p class="terms-notice">by continuing you agree to the <a href="terms.html">terms of service and privacy policy</a></p>
-  <a id="aiChatLink" href="https://chat.sakana.ai/?prompt=">ai chat</a>
 <script>
-  // Hugging Face dataset containing gzip-compressed CSV database files.
-  const DATASET_ID = 'infinity-non-comercial/sandstormsearchdatabase';
-  const HF_API = 'https://huggingface.co/api/datasets/' + DATASET_ID;
-  const HF_FILES = 'https://huggingface.co/datasets/' + DATASET_ID + '/resolve/main/';
-
   const searchInput = document.getElementById('searchInput');
   const searchForm = document.getElementById('searchForm');
   const statusEl = document.getElementById('status');
   const tableBody = document.getElementById('tableBody');
   const loadMoreButton = document.getElementById('loadMore');
-  let searchRecords = [];
-  const seenRecordKeys = new Set();
-  let duplicateRecordsSkipped = 0;
-  let files = [];
-  let nextFileIndex = 0;
-  let loadedFiles = 0;
-  let loadErrors = 0;
-  let isLoadingFile = false;
 
-  const aiChatLink = document.getElementById('aiChatLink');
-
-  function updateAiChatLink() {
-    aiChatLink.href = 'https://chat.sakana.ai/?prompt=' + encodeURIComponent(searchInput.value.trim());
-  }
+  let loadedCount = 0;
+  let totalServerResults = 0;
+  let isFetching = false;
+  let abortController = null;
+  let debounceTimer = null;
 
   function getQueryParameter() {
     const params = new URLSearchParams(window.location.search);
@@ -84,108 +73,28 @@
     statusEl.style.color = isError ? '#b33939' : '#8c7b64';
   }
 
-
-  function extractUrl(row) {
-    for (const value of row) {
-      const match = value.match(/https?:\/\/[^\s"'<>|,]+/i);
-      if (match) {
-        try {
-          const url = new URL(match[0]);
-          if (url.protocol === 'http:' || url.protocol === 'https:') return url.href;
-        } catch (_) {}
-      }
+  function updateAiChatLink() {
+    const aiChatLink = document.getElementById('aiChatLink');
+    if (aiChatLink) {
+      aiChatLink.href = 'https://chat.sakana.ai/?prompt=' + encodeURIComponent(searchInput.value.trim());
     }
-    return '';
   }
 
-  function getRecordKey(title, text, url) {
-    if (url) {
-      try {
-        const parsed = new URL(url);
-        parsed.hash = '';
-        parsed.hostname = parsed.hostname.toLowerCase();
-        if ((parsed.protocol === 'https:' && parsed.port === '443') ||
-            (parsed.protocol === 'http:' && parsed.port === '80')) parsed.port = '';
-        for (const key of Array.from(parsed.searchParams.keys())) {
-          if (/^(utm_.*|fbclid|gclid|dclid|mc_cid|mc_eid|ref_src)$/i.test(key)) parsed.searchParams.delete(key);
-        }
-        parsed.searchParams.sort();
-        if (parsed.pathname.length > 1) parsed.pathname = parsed.pathname.replace(/\/+$/, '');
-        return 'url:' + parsed.href;
-      } catch (_) {}
-    }
-    const normalize = value => (value || '').toLowerCase().replace(/\s+/g, ' ').trim();
-    return 'text:' + normalize(title) + '|' + normalize(text);
-  }
+  function parseCsvResults(csvText) {
+    if (!csvText) return [];
+    const rows = [];
+    let row = [], cell = '', quoted = false, quotePending = false, skipLF = false;
 
-  async function indexCsvStream(inputStream, source, compressed = false) {
-    const stream = compressed
-      ? inputStream.pipeThrough(new DecompressionStream('gzip'))
-      : inputStream;
-    const reader = stream.getReader();
-    const decoder = new TextDecoder();
-    let row = [], cell = '', quoted = false, firstRow = true;
-    let headers = [];
-    let titleIndex = -1;
-    let quotePending = false, skipLF = false;
-
-    function finishRow() {
-      row.push(cell.trim());
-      cell = '';
-      if (firstRow) {
-        firstRow = false;
-        headers = row.map(value => value.trim().toLowerCase().replace(/[\s-]+/g, '_'));
-        titleIndex = headers.findIndex(name => /^(title|page_title|name|page_name|heading)$/.test(name));
-        if (titleIndex < 0) {
-          titleIndex = headers.findIndex(name => !/^(url|link|address)$/.test(name));
-        }
-        row = [];
-        return;
-      }
-      let url = '';
-      let text = '';
-      for (const value of row) {
-        if (!url) {
-          const match = value.match(/https?:\/\/[^\s"'<>|,]+/i);
-          if (match) {
-            try {
-              const parsed = new URL(match[0]);
-              if (parsed.protocol === 'http:' || parsed.protocol === 'https:') url = parsed.href;
-            } catch (_) {}
-          }
-        }
-        if (!/https?:\/\//i.test(value)) text += (text ? ' ' : '') + value;
-      }
-      text = text.replace(/\s+/g, ' ').trim();
-      const title = titleIndex >= 0 && row[titleIndex] ? row[titleIndex].trim() : '';
-      if (text || url) {
-        const displayText = text || url;
-        const recordKey = getRecordKey(title, displayText, url);
-        if (seenRecordKeys.has(recordKey)) {
-          duplicateRecordsSkipped++;
-        } else {
-          seenRecordKeys.add(recordKey);
-          searchRecords.push({
-            title,
-            text: displayText,
-            searchText: (displayText + ' ' + title + ' ' + url).toLowerCase(),
-            titleSearchText: title.toLowerCase(),
-            url,
-            source
-          });
-        }
-      }
-      row = [];
-    }
-
-    function consume(ch) {
+    for (let i = 0; i < csvText.length; i++) {
+      const ch = csvText[i];
       if (skipLF) {
         skipLF = false;
-        if (ch === '\n') return;
+        if (ch === '
+') continue;
       }
       if (quotePending) {
         quotePending = false;
-        if (ch === '"') { cell += '"'; return; }
+        if (ch === '"') { cell += '"'; continue; }
         quoted = false;
       }
       if (ch === '"') {
@@ -193,107 +102,54 @@
         else if (cell.length === 0) quoted = true;
         else cell += ch;
       } else if (ch === ',' && !quoted) {
-        row.push(cell.trim()); cell = '';
-      } else if (ch === '\r' && !quoted) {
-        finishRow(); skipLF = true;
-      } else if (ch === '\n' && !quoted) {
-        finishRow();
+        row.push(cell); cell = '';
+      } else if (ch === '
+' && !quoted) {
+        row.push(cell); rows.push(row); row = []; cell = ''; skipLF = true;
+      } else if (ch === '
+' && !quoted) {
+        row.push(cell); rows.push(row); row = []; cell = '';
       } else {
         cell += ch;
       }
     }
+    if (cell || row.length) {
+      row.push(cell);
+      rows.push(row);
+    }
 
-    try {
-      let lastProgressCount = 0;
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        const chunk = decoder.decode(value, { stream: true });
-        for (let i = 0; i < chunk.length; i++) consume(chunk[i]);
+    if (rows.length <= 1) return [];
+    const headers = rows[0].map(h => h.trim().toLowerCase());
+    const idxName = headers.indexOf('site_name');
+    const idxUrl = headers.indexOf('site_url');
+    const idxTitle = headers.indexOf('title');
+    const idxText = headers.indexOf('text');
 
-        // Yield to the browser between network chunks so typing and rendering stay responsive.
-        if (searchRecords.length - lastProgressCount >= 500) {
-          lastProgressCount = searchRecords.length;
-          setStatus('Loading database… ' + searchRecords.length.toLocaleString() +
-            ' records indexed so far. You can already search these results.');
-          await new Promise(resolve => setTimeout(resolve, 0));
-        }
+    const records = [];
+    for (let i = 1; i < rows.length; i++) {
+      const r = rows[i];
+      const title = (idxTitle >= 0 && r[idxTitle] ? r[idxTitle].trim() : '') ||
+                    (idxName >= 0 && r[idxName] ? r[idxName].trim() : '');
+      const url = idxUrl >= 0 && r[idxUrl] ? r[idxUrl].trim() : '';
+      const text = idxText >= 0 && r[idxText] ? r[idxText].trim() : '';
+      if (title || url || text) {
+        records.push({ title, url, text });
       }
-      const tail = decoder.decode();
-      for (let i = 0; i < tail.length; i++) consume(tail[i]);
-      if (quotePending) { quotePending = false; quoted = false; }
-      if (cell || row.length) finishRow();
-    } finally {
-      reader.releaseLock();
     }
+    return records;
   }
 
-  function encodeRepoPath(path) {
-    return path.split('/').map(encodeURIComponent).join('/');
-  }
-
-  async function loadOneFile(file, index) {
-    const url = HF_FILES + encodeRepoPath(file);
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(file + ' (HTTP ' + response.status + ')');
-    if (!response.body) throw new Error('Streaming downloads are not supported by this browser.');
-    const compressed = file.toLowerCase().endsWith('.gz');
-    if (compressed && typeof DecompressionStream === 'undefined') throw new Error('This browser does not support gzip decompression.');
-    await indexCsvStream(response.body, url, compressed);
-    loadedFiles++;
-  }
   function updateLoadMoreButton() {
-    const hasMore = nextFileIndex < files.length;
+    const hasMore = loadedCount > 0 && loadedCount < totalServerResults;
     loadMoreButton.style.display = hasMore ? 'block' : 'none';
-    loadMoreButton.disabled = isLoadingFile;
-    loadMoreButton.textContent = isLoadingFile ? 'Loading…' : 'Load more';
+    loadMoreButton.disabled = isFetching;
+    loadMoreButton.textContent = isFetching ? 'Loading…' : 'Load more';
   }
 
-  async function loadNextFile() {
-    if (isLoadingFile || nextFileIndex >= files.length) return;
-    isLoadingFile = true;
-    updateLoadMoreButton();
-    const index = nextFileIndex++;
-    const file = files[index];
-    try {
-      await loadOneFile(file, index);
-      if (searchInput.value.trim()) filterData();
-      else showResults([]);
-      setStatus('Loaded ' + loadedFiles + ' of ' + files.length + ' files · ' +
-        searchRecords.length.toLocaleString() + ' unique records · ' + duplicateRecordsSkipped.toLocaleString() + ' duplicates skipped. ' +
-        (nextFileIndex < files.length ? 'Load the next file to see more results.' : 'All files loaded.'));
-    } catch (error) {
-      loadErrors++;
-      setStatus('Could not load ' + file + ': ' + (error.message || String(error)) +
-        '. You can continue with the next file.', true);
-    } finally {
-      isLoadingFile = false;
-      updateLoadMoreButton();
-    }
-  }
-
-  async function loadDatabase() {
-    setStatus('Getting the list of database files from Hugging Face…');
-    const response = await fetch(HF_API, { headers: { Accept: 'application/json' }, cache: 'no-cache' });
-    if (!response.ok) throw new Error('Could not access the Hugging Face dataset (HTTP ' + response.status + ').');
-    const metadata = await response.json();
-    const availableFiles = (metadata.siblings || [])
-      .map(item => item.rfilename)
-      .filter(name => typeof name === 'string');
-    const csvFiles = availableFiles.filter(name => name.toLowerCase().endsWith('.csv'));
-    const gzipFiles = availableFiles.filter(name => name.toLowerCase().endsWith('.csv.gz') || name.toLowerCase().endsWith('.gz'));
-    files = csvFiles.length ? csvFiles : gzipFiles;
-
-    if (!files.length) throw new Error('No .csv or .gz database files were found in the Hugging Face dataset.');
-
-    setStatus('Found ' + files.length + (csvFiles.length ? ' CSV files' : ' compressed files') + '. Loading the first file…');
-    updateLoadMoreButton();
-    await loadNextFile();
-  }
-
-  function showResults(results) {
+  function renderBatch(records, append = false) {
     const fragment = document.createDocumentFragment();
-    if (!results.length) {
+
+    if (!append && !records.length) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
       td.colSpan = 1;
@@ -301,95 +157,151 @@
       td.textContent = searchInput.value.trim() ? 'No matching results found.' : 'Enter a search term to begin.';
       tr.appendChild(td);
       fragment.appendChild(tr);
-    } else {
-      for (const result of results.slice(0, 100)) {
-        const tr = document.createElement('tr');
-        const td = document.createElement('td');
-        const title = document.createElement('span');
-        title.className = 'result-title';
-        title.textContent = result.title || result.text || result.url || 'Untitled result';
-        if (result.url) {
-          const link = document.createElement('a');
-          link.className = 'result-link';
-          link.href = result.url;
-          link.target = '_blank';
-          link.rel = 'noopener noreferrer';
-          link.appendChild(title);
-          td.appendChild(link);
-          const address = document.createElement('span');
-          address.className = 'result-url';
-          address.textContent = result.url;
-          td.appendChild(address);
-        } else {
-          td.appendChild(title);
-        }
-        tr.appendChild(td);
-        fragment.appendChild(tr);
-      }
-    }
-    tableBody.replaceChildren(fragment);
-    tableBody.style.display = 'table-row-group';
-    tableBody.style.visibility = 'visible';
-  }
-
-  function filterData() {
-    const query = searchInput.value.trim().toLocaleLowerCase();
-    if (!query) {
-      showResults([]);
-      setStatus('Search database ready: ' + searchRecords.length + ' searchable records.');
+      tableBody.replaceChildren(fragment);
+      updateLoadMoreButton();
       return;
     }
-    const terms = query.split(/\s+/).filter(Boolean);
-    const matches = [];
-    for (const record of searchRecords) {
-      if (terms.every(term => record.searchText.includes(term))) {
-        const titleMatches = terms.filter(term => record.titleSearchText && record.titleSearchText.includes(term)).length;
-        matches.push({ record, titleMatches });
+
+    for (const result of records) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      const title = document.createElement('span');
+      title.className = 'result-title';
+      title.textContent = result.title || result.text || result.url || 'Untitled result';
+
+      if (result.url) {
+        const link = document.createElement('a');
+        link.className = 'result-link';
+        link.href = result.url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.appendChild(title);
+        td.appendChild(link);
+
+        const address = document.createElement('span');
+        address.className = 'result-url';
+        address.textContent = result.url;
+        td.appendChild(address);
+      } else {
+        td.appendChild(title);
       }
+
+      tr.appendChild(td);
+      fragment.appendChild(tr);
     }
-    // Pages whose titles contain more of the query terms rank first.
-    matches.sort((a, b) => b.titleMatches - a.titleMatches);
-    const results = matches.slice(0, 100).map(match => match.record);
-    showResults(results);
-    setStatus((results.length === 100 ? 'Showing first 100 matches' : results.length + ' matching result' + (results.length === 1 ? '' : 's')) +
-      ' in ' + loadedFiles + ' loaded file' + (loadedFiles === 1 ? '' : 's') +
-      ' · ' + duplicateRecordsSkipped.toLocaleString() + ' duplicates skipped.');
+
+    if (append) {
+      tableBody.appendChild(fragment);
+    } else {
+      tableBody.replaceChildren(fragment);
+    }
+    updateLoadMoreButton();
+  }
+
+  async function executeSearch(append = false) {
+    const query = searchInput.value.trim();
+    if (!query) {
+      if (abortController) abortController.abort();
+      loadedCount = 0;
+      totalServerResults = 0;
+      renderBatch([], false);
+      setStatus('Enter a search term to begin.');
+      return;
+    }
+
+    if (append && isFetching) return;
+
+    if (!append) {
+      if (abortController) abortController.abort();
+      loadedCount = 0;
+      totalServerResults = 0;
+    }
+
+    abortController = new AbortController();
+    isFetching = true;
+    updateLoadMoreButton();
+
+    setStatus(append ? 'Loading more results…' : 'Searching database…');
+    try {
+      const url = `/api/proxy?q=${encodeURIComponent(query)}&offset=${loadedCount}`;
+      const response = await fetch(url, { signal: abortController.signal });
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.error || ('HTTP ' + response.status));
+      }
+
+      const batch = parseCsvResults(data.results);
+      loadedCount += batch.length;
+      totalServerResults = typeof data.nrofre === 'number' ? data.nrofre : loadedCount;
+
+      isFetching = false;
+      renderBatch(batch, append);
+
+      setStatus(
+        totalServerResults === 0
+          ? 'No matching results found.'
+          : `Showing ${loadedCount.toLocaleString()} of ${totalServerResults.toLocaleString()} matching result${totalServerResults === 1 ? '' : 's'}.`
+      );
+    } catch (error) {
+      if (error.name === 'AbortError') return;
+      isFetching = false;
+      if (!append) {
+        loadedCount = 0;
+        totalServerResults = 0;
+        renderBatch([], false);
+      } else {
+        updateLoadMoreButton();
+      }
+      setStatus('Search failed: ' + (error.message || String(error)), true);
+    }
   }
 
   function saveSearchInUrl() {
-    const url = new URL(window.location.href);
-    const query = searchInput.value.trim();
-    for (const key of Array.from(url.searchParams.keys())) {
-      if (key.toLowerCase() === 'q') url.searchParams.delete(key);
-    }
-    if (query) url.searchParams.set('q', query);
-    window.history.replaceState({}, '', url.toString());
+    try {
+      const url = new URL(window.location.href);
+      const query = searchInput.value.trim();
+      for (const key of Array.from(url.searchParams.keys())) {
+        if (key.toLowerCase() === 'q') url.searchParams.delete(key);
+      }
+      if (query) url.searchParams.set('q', query);
+      window.history.replaceState({}, '', url.pathname + url.search);
+    } catch (_) {}
   }
 
   searchForm.addEventListener('submit', event => {
     event.preventDefault();
+    clearTimeout(debounceTimer);
     saveSearchInUrl();
     updateAiChatLink();
-    filterData();
+    executeSearch(false);
   });
 
-  // Typing only updates the AI link. Search runs on Enter so large indexes
-  // cannot interrupt typing or make the input appear to clear.
-  searchInput.addEventListener('input', updateAiChatLink);
-
-  loadMoreButton.addEventListener('click', loadNextFile);
-  searchInput.value = getQueryParameter();
-  updateAiChatLink();
-  loadDatabase().catch(error => {
-    setStatus(error.message || 'Could not load the search database.', true);
+  searchInput.addEventListener('input', () => {
+    saveSearchInUrl();
+    updateAiChatLink();
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => executeSearch(false), 400);
   });
+
+  loadMoreButton.addEventListener('click', () => executeSearch(true));
+
+  const initialQuery = getQueryParameter();
+  if (initialQuery) {
+    searchInput.value = initialQuery;
+    updateAiChatLink();
+    executeSearch(false);
+  } else {
+    renderBatch([], false);
+  }
 </script>
-  <a href="https://github.com/otizemlanetzag/sandstorm_search">github</a>
-  <a href="contact.html">contact</a>
-  <a href="about.html">about</a> 
-  <a href="api-docs.html">api</a>
-  <a href="crawl-your-site.html">add your site to our index</a>
-   </p>
-  
+  <div class="footer-links">
+    <a href="https://github.com/otizemlanetzag/sandstorm_search">github</a>
+    <a href="contact.html">contact</a>
+    <a href="about.html">about</a>
+    <a href="api-docs.html">api</a>
+    <a href="crawl-your-site.html">add your site to our index</a>
+    <a id="aiChatLink" href="https://chat.sakana.ai/?prompt=">ai chat</a>
+  </div>
 </body>
 </html>
