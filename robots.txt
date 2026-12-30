@@ -1,0 +1,84 @@
+# ==========================================
+# חסימת סורקים של Meta (AI + הטמעות בוואטסאפ, פייסבוק ואינסטגרם)
+# ==========================================
+User-agent: facebookexternalhit
+User-agent: FacebookBot
+User-agent: meta-externalagent
+User-agent: meta-externalfetcher
+User-agent: meta-webindexer
+User-agent: meta-externalads
+Disallow: /
+
+# ==========================================
+# חסימת מנועי חיפוש סיניים
+# ==========================================
+User-agent: Baiduspider
+User-agent: Baiduspider-image
+User-agent: Baiduspider-video
+User-agent: Baiduspider-news
+User-agent: baidu
+User-agent: Sogou
+User-agent: Sogou web spider
+User-agent: Sogou inst spider
+User-agent: 360Spider
+User-agent: HaoSouSpider
+User-agent: YisouSpider
+User-agent: PetalBot
+Disallow: /
+
+# ==========================================
+# חסימה מלאה של Yandex ומנועי חיפוש רוסיים
+# ==========================================
+User-agent: Yandex
+User-agent: YandexBot
+User-agent: YandexMobileBot
+User-agent: YandexImages
+User-agent: YandexVideo
+User-agent: YandexMedia
+User-agent: YandexBlogs
+User-agent: YandexNews
+User-agent: YandexFavicons
+User-agent: YandexWebmaster
+User-agent: YandexDirect
+User-agent: YandexMetrika
+User-agent: YandexSitelinks
+User-agent: YandexVertis
+User-agent: YandexMarket
+User-agent: YandexCalendar
+User-agent: YandexRCA
+User-agent: YandexAdditional
+User-agent: YandexAdditionalBot
+User-agent: Mail.Ru
+Disallow: /
+
+# ==========================================
+# חסימת סורקי AI סיניים ורוסיים (כולל Z.AI)
+# ==========================================
+User-agent: ChatGLM-Spider
+User-agent: ZhipuBot
+User-agent: Z.AI
+User-agent: Bytespider
+User-agent: TikTokSpider
+User-agent: DeepSeekBot
+User-agent: Qwenbot
+User-agent: TongyiBot
+User-agent: KimiBot
+User-agent: Kimi-SearchBot
+User-agent: MoonshotBot
+User-agent: Hunyuan
+User-agent: TencentBot
+User-agent: Baidu-YunGuanCe
+User-agent: YandexGPT
+Disallow: /
+
+# ==========================================
+# הגבלת קצב לכל שאר הסורקים (בקשה 1 בשנייה)
+# ==========================================
+User-agent: *
+Crawl-delay: 1
+Disallow: /admin/
+Disallow: /login/
+Disallow: /wp-admin/
+Allow: /
+
+Sitemap: https://https://sandstormsearch.vercel.app/

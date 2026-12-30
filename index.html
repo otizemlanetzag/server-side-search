@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sandstorm Search</title>
+  <style>
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;padding:28px 16px;background:linear-gradient(135deg,#f3ede2,#e7decb);color:#4a3e3d;font-family:system-ui,-apple-system,sans-serif}
+    .container{max-width:760px;margin:40px auto;background:#fffdf9;padding:28px 24px;border-radius:16px;box-shadow:0 12px 40px #87785f26;border:1px solid #e8dec9}
+    h1{font-size:26px;color:#705e49;margin:0 0 16px}
+    .status{color:#8c7b64;margin:0 0 16px;font-size:14px}
+    input{width:100%;padding:14px 16px;margin-bottom:18px;border:1px solid #d9ccb4;border-radius:10px;font-size:16px;background:#faf7f0;color:#4a3e3d}
+    input:focus{outline:2px solid #bfae93;outline-offset:1px}
+    table{width:100%;border-collapse:collapse;margin-top:8px}
+    th,td{border:1px solid #ebdcb9;padding:13px 14px;text-align:left;overflow-wrap:anywhere}
+    th{background:#efe6cf;color:#61503b;font-size:13px;text-transform:uppercase}
+    tbody{display:table-row-group;visibility:visible}
+    tbody tr{display:table-row;cursor:pointer;background:#fffdf9}
+    tbody td{display:table-cell;min-height:48px;height:auto;color:#4a3e3d;background:#fffdf9;line-height:1.5;vertical-align:top}
+    tbody tr:hover td{background:#f3ebda}
+    .empty{color:#8c7b64;text-align:center;cursor:default}
+    #loadMore{display:none;margin:18px auto 0;padding:12px 22px;border:0;border-radius:10px;background:#705e49;color:white;font-size:15px;cursor:pointer}
+    #loadMore:hover{background:#5c4b38}#loadMore:disabled{opacity:.6;cursor:wait}
+    .result-title{display:block;color:#4a3e3d;font-weight:600;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;overflow:hidden;line-height:1.45;max-height:4.35em}
+    .result-url{display:block;color:#8c7b64;font-size:12px;margin-top:5px;overflow-wrap:anywhere}
+    .result-link{color:inherit;text-decoration:none;display:block}
+    .result-link:hover .result-title{text-decoration:underline}
+    .terms-notice{max-width:760px;margin:14px auto 22px;text-align:center}
+    @media(max-width:480px){.container{margin:8px auto;padding:20px 14px}h1{font-size:23px}}
+  </style>
+</head>
+<body>
+  <main class="container">
+    <h1>Sandstorm Search</h1>
+    <p id="status" class="status" role="status">Connecting to the search database…</p>
+    <form id="searchForm">
+      <input id="searchInput" type="search" placeholder="Type a search and press Enter…" aria-label="Search data" autocomplete="off">
+    </form>
+    <table>
+      <thead><tr><th>Search results</th></tr></thead>
+      <tbody id="tableBody"></tbody>
+    </table>
+    <button id="loadMore" type="button">Load more</button>
+  </main>
+  <p class="terms-notice">by continuing you agree to the <a href="terms.html">terms of service and privacy policy</a></p>
+  <a id="aiChatLink" href="https://chat.sakana.ai/?prompt=">ai chat</a>
+<script>
+  // Hugging Face dataset containing gzip-compressed CSV database files.
+  const DATASET_ID = 'infinity-non-comercial/sandstormsearchdatabase';
+  const HF_API = 'https://huggingface.co/api/datasets/' + DATASET_ID;
+  const HF_FILES = 'https://huggingface.co/datasets/' + DATASET_ID + '/resolve/main/';
+
+  const searchInput = document.getElementById('searchInput');
+  const searchForm = document.getElementById('searchForm');
+  const statusEl = document.getElementById('status');
+  const tableBody = document.getElementById('tableBody');
+  const loadMoreButton = document.getElementById('loadMore');
+  let searchRecords = [];
+  const seenRecordKeys = new Set();
+  let duplicateRecordsSkipped = 0;
+  let files = [];
+  let nextFileIndex = 0;
+  let loadedFiles = 0;
+  let loadErrors = 0;
+  let isLoadingFile = false;
+
+  const aiChatLink = document.getElementById('aiChatLink');
+
+  function updateAiChatLink() {
+    aiChatLink.href = 'https://chat.sakana.ai/?prompt=' + encodeURIComponent(searchInput.value.trim());
+  }
+
+  function getQueryParameter() {
+    const params = new URLSearchParams(window.location.search);
+    for (const [key, value] of params.entries()) {
+      if (key.toLowerCase() === 'q' && value.trim()) return value.trim();
+    }
+    return '';
+  }
+
+  function setStatus(message, isError = false) {
+    statusEl.textContent = message;
+    statusEl.style.color = isError ? '#b33939' : '#8c7b64';
+  }
+
+
+  function extractUrl(row) {
+    for (const value of row) {
+      const match = value.match(/https?:\/\/[^\s"'<>|,]+/i);
+      if (match) {
+        try {
+          const url = new URL(match[0]);
+          if (url.protocol === 'http:' || url.protocol === 'https:') return url.href;
+        } catch (_) {}
+      }
+    }
+    return '';
+  }
+
+  function getRecordKey(title, text, url) {
+    if (url) {
+      try {
+        const parsed = new URL(url);
+        parsed.hash = '';
+        parsed.hostname = parsed.hostname.toLowerCase();
+        if ((parsed.protocol === 'https:' && parsed.port === '443') ||
+            (parsed.protocol === 'http:' && parsed.port === '80')) parsed.port = '';
+        for (const key of Array.from(parsed.searchParams.keys())) {
+          if (/^(utm_.*|fbclid|gclid|dclid|mc_cid|mc_eid|ref_src)$/i.test(key)) parsed.searchParams.delete(key);
+        }
+        parsed.searchParams.sort();
+        if (parsed.pathname.length > 1) parsed.pathname = parsed.pathname.replace(/\/+$/, '');
+        return 'url:' + parsed.href;
+      } catch (_) {}
+    }
+    const normalize = value => (value || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    return 'text:' + normalize(title) + '|' + normalize(text);
+  }
+
+  async function indexCsvStream(inputStream, source, compressed = false) {
+    const stream = compressed
+      ? inputStream.pipeThrough(new DecompressionStream('gzip'))
+      : inputStream;
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let row = [], cell = '', quoted = false, firstRow = true;
+    let headers = [];
+    let titleIndex = -1;
+    let quotePending = false, skipLF = false;
+
+    function finishRow() {
+      row.push(cell.trim());
+      cell = '';
+      if (firstRow) {
+        firstRow = false;
+        headers = row.map(value => value.trim().toLowerCase().replace(/[\s-]+/g, '_'));
+        titleIndex = headers.findIndex(name => /^(title|page_title|name|page_name|heading)$/.test(name));
+        if (titleIndex < 0) {
+          titleIndex = headers.findIndex(name => !/^(url|link|address)$/.test(name));
+        }
+        row = [];
+        return;
+      }
+      let url = '';
+      let text = '';
+      for (const value of row) {
+        if (!url) {
+          const match = value.match(/https?:\/\/[^\s"'<>|,]+/i);
+          if (match) {
+            try {
+              const parsed = new URL(match[0]);
+              if (parsed.protocol === 'http:' || parsed.protocol === 'https:') url = parsed.href;
+            } catch (_) {}
+          }
+        }
+        if (!/https?:\/\//i.test(value)) text += (text ? ' ' : '') + value;
+      }
+      text = text.replace(/\s+/g, ' ').trim();
+      const title = titleIndex >= 0 && row[titleIndex] ? row[titleIndex].trim() : '';
+      if (text || url) {
+        const displayText = text || url;
+        const recordKey = getRecordKey(title, displayText, url);
+        if (seenRecordKeys.has(recordKey)) {
+          duplicateRecordsSkipped++;
+        } else {
+          seenRecordKeys.add(recordKey);
+          searchRecords.push({
+            title,
+            text: displayText,
+            searchText: (displayText + ' ' + title + ' ' + url).toLowerCase(),
+            titleSearchText: title.toLowerCase(),
+            url,
+            source
+          });
+        }
+      }
+      row = [];
+    }
+
+    function consume(ch) {
+      if (skipLF) {
+        skipLF = false;
+        if (ch === '\n') return;
+      }
+      if (quotePending) {
+        quotePending = false;
+        if (ch === '"') { cell += '"'; return; }
+        quoted = false;
+      }
+      if (ch === '"') {
+        if (quoted) quotePending = true;
+        else if (cell.length === 0) quoted = true;
+        else cell += ch;
+      } else if (ch === ',' && !quoted) {
+        row.push(cell.trim()); cell = '';
+      } else if (ch === '\r' && !quoted) {
+        finishRow(); skipLF = true;
+      } else if (ch === '\n' && !quoted) {
+        finishRow();
+      } else {
+        cell += ch;
+      }
+    }
+
+    try {
+      let lastProgressCount = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const chunk = decoder.decode(value, { stream: true });
+        for (let i = 0; i < chunk.length; i++) consume(chunk[i]);
+
+        // Yield to the browser between network chunks so typing and rendering stay responsive.
+        if (searchRecords.length - lastProgressCount >= 500) {
+          lastProgressCount = searchRecords.length;
+          setStatus('Loading database… ' + searchRecords.length.toLocaleString() +
+            ' records indexed so far. You can already search these results.');
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+      }
+      const tail = decoder.decode();
+      for (let i = 0; i < tail.length; i++) consume(tail[i]);
+      if (quotePending) { quotePending = false; quoted = false; }
+      if (cell || row.length) finishRow();
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  function encodeRepoPath(path) {
+    return path.split('/').map(encodeURIComponent).join('/');
+  }
+
+  async function loadOneFile(file, index) {
+    const url = HF_FILES + encodeRepoPath(file);
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(file + ' (HTTP ' + response.status + ')');
+    if (!response.body) throw new Error('Streaming downloads are not supported by this browser.');
+    const compressed = file.toLowerCase().endsWith('.gz');
+    if (compressed && typeof DecompressionStream === 'undefined') throw new Error('This browser does not support gzip decompression.');
+    await indexCsvStream(response.body, url, compressed);
+    loadedFiles++;
+  }
+  function updateLoadMoreButton() {
+    const hasMore = nextFileIndex < files.length;
+    loadMoreButton.style.display = hasMore ? 'block' : 'none';
+    loadMoreButton.disabled = isLoadingFile;
+    loadMoreButton.textContent = isLoadingFile ? 'Loading…' : 'Load more';
+  }
+
+  async function loadNextFile() {
+    if (isLoadingFile || nextFileIndex >= files.length) return;
+    isLoadingFile = true;
+    updateLoadMoreButton();
+    const index = nextFileIndex++;
+    const file = files[index];
+    try {
+      await loadOneFile(file, index);
+      if (searchInput.value.trim()) filterData();
+      else showResults([]);
+      setStatus('Loaded ' + loadedFiles + ' of ' + files.length + ' files · ' +
+        searchRecords.length.toLocaleString() + ' unique records · ' + duplicateRecordsSkipped.toLocaleString() + ' duplicates skipped. ' +
+        (nextFileIndex < files.length ? 'Load the next file to see more results.' : 'All files loaded.'));
+    } catch (error) {
+      loadErrors++;
+      setStatus('Could not load ' + file + ': ' + (error.message || String(error)) +
+        '. You can continue with the next file.', true);
+    } finally {
+      isLoadingFile = false;
+      updateLoadMoreButton();
+    }
+  }
+
+  async function loadDatabase() {
+    setStatus('Getting the list of database files from Hugging Face…');
+    const response = await fetch(HF_API, { headers: { Accept: 'application/json' }, cache: 'no-cache' });
+    if (!response.ok) throw new Error('Could not access the Hugging Face dataset (HTTP ' + response.status + ').');
+    const metadata = await response.json();
+    const availableFiles = (metadata.siblings || [])
+      .map(item => item.rfilename)
+      .filter(name => typeof name === 'string');
+    const csvFiles = availableFiles.filter(name => name.toLowerCase().endsWith('.csv'));
+    const gzipFiles = availableFiles.filter(name => name.toLowerCase().endsWith('.csv.gz') || name.toLowerCase().endsWith('.gz'));
+    files = csvFiles.length ? csvFiles : gzipFiles;
+
+    if (!files.length) throw new Error('No .csv or .gz database files were found in the Hugging Face dataset.');
+
+    setStatus('Found ' + files.length + (csvFiles.length ? ' CSV files' : ' compressed files') + '. Loading the first file…');
+    updateLoadMoreButton();
+    await loadNextFile();
+  }
+
+  function showResults(results) {
+    const fragment = document.createDocumentFragment();
+    if (!results.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 1;
+      td.className = 'empty';
+      td.textContent = searchInput.value.trim() ? 'No matching results found.' : 'Enter a search term to begin.';
+      tr.appendChild(td);
+      fragment.appendChild(tr);
+    } else {
+      for (const result of results.slice(0, 100)) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        const title = document.createElement('span');
+        title.className = 'result-title';
+        title.textContent = result.title || result.text || result.url || 'Untitled result';
+        if (result.url) {
+          const link = document.createElement('a');
+          link.className = 'result-link';
+          link.href = result.url;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.appendChild(title);
+          td.appendChild(link);
+          const address = document.createElement('span');
+          address.className = 'result-url';
+          address.textContent = result.url;
+          td.appendChild(address);
+        } else {
+          td.appendChild(title);
+        }
+        tr.appendChild(td);
+        fragment.appendChild(tr);
+      }
+    }
+    tableBody.replaceChildren(fragment);
+    tableBody.style.display = 'table-row-group';
+    tableBody.style.visibility = 'visible';
+  }
+
+  function filterData() {
+    const query = searchInput.value.trim().toLocaleLowerCase();
+    if (!query) {
+      showResults([]);
+      setStatus('Search database ready: ' + searchRecords.length + ' searchable records.');
+      return;
+    }
+    const terms = query.split(/\s+/).filter(Boolean);
+    const matches = [];
+    for (const record of searchRecords) {
+      if (terms.every(term => record.searchText.includes(term))) {
+        const titleMatches = terms.filter(term => record.titleSearchText && record.titleSearchText.includes(term)).length;
+        matches.push({ record, titleMatches });
+      }
+    }
+    // Pages whose titles contain more of the query terms rank first.
+    matches.sort((a, b) => b.titleMatches - a.titleMatches);
+    const results = matches.slice(0, 100).map(match => match.record);
+    showResults(results);
+    setStatus((results.length === 100 ? 'Showing first 100 matches' : results.length + ' matching result' + (results.length === 1 ? '' : 's')) +
+      ' in ' + loadedFiles + ' loaded file' + (loadedFiles === 1 ? '' : 's') +
+      ' · ' + duplicateRecordsSkipped.toLocaleString() + ' duplicates skipped.');
+  }
+
+  function saveSearchInUrl() {
+    const url = new URL(window.location.href);
+    const query = searchInput.value.trim();
+    for (const key of Array.from(url.searchParams.keys())) {
+      if (key.toLowerCase() === 'q') url.searchParams.delete(key);
+    }
+    if (query) url.searchParams.set('q', query);
+    window.history.replaceState({}, '', url.toString());
+  }
+
+  searchForm.addEventListener('submit', event => {
+    event.preventDefault();
+    saveSearchInUrl();
+    updateAiChatLink();
+    filterData();
+  });
+
+  // Typing only updates the AI link. Search runs on Enter so large indexes
+  // cannot interrupt typing or make the input appear to clear.
+  searchInput.addEventListener('input', updateAiChatLink);
+
+  loadMoreButton.addEventListener('click', loadNextFile);
+  searchInput.value = getQueryParameter();
+  updateAiChatLink();
+  loadDatabase().catch(error => {
+    setStatus(error.message || 'Could not load the search database.', true);
+  });
+</script>
+  <a href="https://github.com/otizemlanetzag/sandstorm_search">github</a>
+  <a href="contact.html">contact</a>
+  <a href="about.html">about</a> 
+  <a href="api-docs.html">api</a>
+  <a href="crawl-your-site.html">add your site to our index</a>
+   </p>
+  
+</body>
+</html>
