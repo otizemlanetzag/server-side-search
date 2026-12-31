@@ -54,6 +54,9 @@
   const tableBody = document.getElementById('tableBody');
   const loadMoreButton = document.getElementById('loadMore');
 
+  const HF_DATASET_ID = 'infinity-non-comercial/sandstormsearchdatabase';
+  const PAGE_SIZE = 20;
+
   let loadedCount = 0;
   let totalServerResults = 0;
   let isFetching = false;
@@ -80,60 +83,46 @@
     }
   }
 
-  function parseCsvResults(csvText) {
-    if (!csvText) return [];
-    const rows = [];
-    let row = [], cell = '', quoted = false, quotePending = false, skipLF = false;
+  async function searchHuggingFaceDirect(query, offset, signal) {
+    const params = new URLSearchParams({
+      dataset: HF_DATASET_ID,
+      config: 'default',
+      split: 'train',
+      query: query,
+      offset: Math.max(0, offset),
+      length: PAGE_SIZE
+    });
 
-    for (let i = 0; i < csvText.length; i++) {
-      const ch = csvText[i];
-      if (skipLF) {
-        skipLF = false;
-        if (ch === '\n') continue;
-      }
-      if (quotePending) {
-        quotePending = false;
-        if (ch === '"') { cell += '"'; continue; }
-        quoted = false;
-      }
-      if (ch === '"') {
-        if (quoted) quotePending = true;
-        else if (cell.length === 0) quoted = true;
-        else cell += ch;
-      } else if (ch === ',' && !quoted) {
-        row.push(cell); cell = '';
-      } else if (ch === '\r' && !quoted) {
-        row.push(cell); rows.push(row); row = []; cell = ''; skipLF = true;
-      } else if (ch === '\n' && !quoted) {
-        row.push(cell); rows.push(row); row = []; cell = '';
-      } else {
-        cell += ch;
-      }
-    }
-    if (cell || row.length) {
-      row.push(cell);
-      rows.push(row);
+    const hfHost = 'datasets-server.' + 'huggingface.co';
+    const searchUrl = `https://${hfHost}/search?${params.toString()}`;
+
+    const response = await fetch(searchUrl, {
+      method: 'GET',
+      headers: { 'Accept': 'application/json' },
+      signal: signal
+    });
+
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`HTTP ${response.status}: ${errText.slice(0, 200)}`);
     }
 
-    if (rows.length <= 1) return [];
-    const headers = rows[0].map(h => h.trim().toLowerCase());
-    const idxName = headers.indexOf('site_name');
-    const idxUrl = headers.indexOf('site_url');
-    const idxTitle = headers.indexOf('title');
-    const idxText = headers.indexOf('text');
+    const data = await response.json();
+    const rows = data.rows || [];
+    const totalMatches = typeof data.num_rows_total === 'number' ? data.num_rows_total : rows.length;
 
     const records = [];
-    for (let i = 1; i < rows.length; i++) {
-      const r = rows[i];
-      const title = (idxTitle >= 0 && r[idxTitle] ? r[idxTitle].trim() : '') ||
-                    (idxName >= 0 && r[idxName] ? r[idxName].trim() : '');
-      const url = idxUrl >= 0 && r[idxUrl] ? r[idxUrl].trim() : '';
-      const text = idxText >= 0 && r[idxText] ? r[idxText].trim() : '';
+    for (const item of rows) {
+      const r = item.row || {};
+      const title = (r.title ? String(r.title).trim() : '') || (r.site_name ? String(r.site_name).trim() : '');
+      const url = r.site_url ? String(r.site_url).trim() : '';
+      const text = r.text ? String(r.text).trim() : '';
       if (title || url || text) {
         records.push({ title, url, text });
       }
     }
-    return records;
+
+    return { records, totalMatches };
   }
 
   function updateLoadMoreButton() {
@@ -220,20 +209,17 @@
 
     setStatus(append ? 'Loading more results…' : 'Searching database…');
     try {
-      const url = `/api/proxy?q=${encodeURIComponent(query)}&offset=${loadedCount}`;
-      const response = await fetch(url, { signal: abortController.signal });
-      const data = await response.json();
+      const { records, totalMatches } = await searchHuggingFaceDirect(
+        query,
+        loadedCount,
+        abortController.signal
+      );
 
-      if (!response.ok) {
-        throw new Error(data.error || ('HTTP ' + response.status));
-      }
-
-      const batch = parseCsvResults(data.results);
-      loadedCount += batch.length;
-      totalServerResults = typeof data.nrofre === 'number' ? data.nrofre : loadedCount;
+      loadedCount += records.length;
+      totalServerResults = totalMatches;
 
       isFetching = false;
-      renderBatch(batch, append);
+      renderBatch(records, append);
 
       setStatus(
         totalServerResults === 0
