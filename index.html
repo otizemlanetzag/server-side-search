@@ -10,8 +10,11 @@
     .container{max-width:760px;margin:40px auto;background:#fffdf9;padding:28px 24px;border-radius:16px;box-shadow:0 12px 40px #87785f26;border:1px solid #e8dec9}
     h1{font-size:26px;color:#705e49;margin:0 0 16px}
     .status{color:#8c7b64;margin:0 0 16px;font-size:14px}
-    input{width:100%;padding:14px 16px;margin-bottom:18px;border:1px solid #d9ccb4;border-radius:10px;font-size:16px;background:#faf7f0;color:#4a3e3d}
+    .search-box{display:flex;gap:8px;margin-bottom:18px}
+    input{flex:1;padding:14px 16px;border:1px solid #d9ccb4;border-radius:10px;font-size:16px;background:#faf7f0;color:#4a3e3d}
     input:focus{outline:2px solid #bfae93;outline-offset:1px}
+    .search-btn{padding:0 20px;border:0;border-radius:10px;background:#705e49;color:white;font-size:15px;font-weight:500;cursor:pointer}
+    .search-btn:hover{background:#5c4b38}
     table{width:100%;border-collapse:collapse;margin-top:8px}
     th,td{border:1px solid #ebdcb9;padding:13px 14px;text-align:left;overflow-wrap:anywhere}
     th{background:#efe6cf;color:#61503b;font-size:13px;text-transform:uppercase}
@@ -36,9 +39,10 @@
 <body>
   <main class="container">
     <h1>Sandstorm Search</h1>
-    <p id="status" class="status" role="status">Enter a search term to begin.</p>
-    <form id="searchForm" action="javascript:void(0);">
+    <p id="status" class="status" role="status">Enter a search term and press Enter.</p>
+    <form id="searchForm" class="search-box" action="javascript:void(0);">
       <input id="searchInput" type="search" placeholder="Type a search and press Enter…" aria-label="Search data" autocomplete="off">
+      <button type="submit" class="search-btn">Search</button>
     </form>
     <table>
       <thead><tr><th>Search results</th></tr></thead>
@@ -55,13 +59,12 @@
   const loadMoreButton = document.getElementById('loadMore');
 
   const HF_DATASET_ID = 'infinity-non-comercial/sandstormsearchdatabase';
-  const PAGE_SIZE = 20;
+  const PAGE_SIZE = 10;
 
   let loadedCount = 0;
   let totalServerResults = 0;
   let isFetching = false;
   let abortController = null;
-  let debounceTimer = null;
 
   function getQueryParameter() {
     const params = new URLSearchParams(window.location.search);
@@ -84,6 +87,12 @@
   }
 
   async function searchHuggingFaceDirect(query, offset, signal) {
+    const cacheKey = `hf_cache:${query.toLowerCase()}:${offset}`;
+    try {
+      const cached = sessionStorage.getItem(cacheKey);
+      if (cached) return JSON.parse(cached);
+    } catch (_) {}
+
     const params = new URLSearchParams({
       dataset: HF_DATASET_ID,
       config: 'default',
@@ -116,13 +125,17 @@
       const r = item.row || {};
       const title = (r.title ? String(r.title).trim() : '') || (r.site_name ? String(r.site_name).trim() : '');
       const url = r.site_url ? String(r.site_url).trim() : '';
-      const text = r.text ? String(r.text).trim() : '';
-      if (title || url || text) {
-        records.push({ title, url, text });
+      if (title || url) {
+        records.push({ title, url });
       }
     }
 
-    return { records, totalMatches };
+    const resultPayload = { records, totalMatches };
+    try {
+      sessionStorage.setItem(cacheKey, JSON.stringify(resultPayload));
+    } catch (_) {}
+
+    return resultPayload;
   }
 
   function updateLoadMoreButton() {
@@ -140,7 +153,7 @@
       const td = document.createElement('td');
       td.colSpan = 1;
       td.className = 'empty';
-      td.textContent = searchInput.value.trim() ? 'No matching results found.' : 'Enter a search term to begin.';
+      td.textContent = searchInput.value.trim() ? 'No matching results found.' : 'Enter a search term and press Enter.';
       tr.appendChild(td);
       fragment.appendChild(tr);
       tableBody.replaceChildren(fragment);
@@ -153,7 +166,7 @@
       const td = document.createElement('td');
       const title = document.createElement('span');
       title.className = 'result-title';
-      title.textContent = result.title || result.text || result.url || 'Untitled result';
+      title.textContent = result.title || result.url || 'Untitled result';
 
       if (result.url) {
         const link = document.createElement('a');
@@ -191,7 +204,7 @@
       loadedCount = 0;
       totalServerResults = 0;
       renderBatch([], false);
-      setStatus('Enter a search term to begin.');
+      setStatus('Enter a search term and press Enter.');
       return;
     }
 
@@ -254,17 +267,13 @@
 
   searchForm.addEventListener('submit', event => {
     event.preventDefault();
-    clearTimeout(debounceTimer);
     saveSearchInUrl();
     updateAiChatLink();
     executeSearch(false);
   });
 
   searchInput.addEventListener('input', () => {
-    saveSearchInUrl();
     updateAiChatLink();
-    clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => executeSearch(false), 400);
   });
 
   loadMoreButton.addEventListener('click', () => executeSearch(true));
