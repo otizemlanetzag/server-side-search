@@ -58,11 +58,12 @@
   const tableBody = document.getElementById('tableBody');
   const loadMoreButton = document.getElementById('loadMore');
 
-  const HF_DATASET_ID = 'infinity-non-comercial/sandstormsearchdatabase';
+  const API_URL = 'https://rw8y62-8080.csb.app';
   const PAGE_SIZE = 10;
 
+  let currentPage = 1;
   let loadedCount = 0;
-  let totalServerResults = 0;
+  let hasMoreResults = false;
   let isFetching = false;
   let abortController = null;
 
@@ -86,28 +87,24 @@
     }
   }
 
-  async function searchHuggingFaceDirect(query, offset, signal) {
-    const cacheKey = `hf_cache:${query.toLowerCase()}:${offset}`;
+  async function searchCustomApi(query, page, signal) {
+    const cacheKey = `csb_cache:${query.toLowerCase()}:${page}`;
     try {
       const cached = sessionStorage.getItem(cacheKey);
       if (cached) return JSON.parse(cached);
     } catch (_) {}
 
-    const params = new URLSearchParams({
-      dataset: HF_DATASET_ID,
-      config: 'default',
-      split: 'train',
-      query: query,
-      offset: Math.max(0, offset),
-      length: PAGE_SIZE
-    });
+    const searchUrl = new URL(API_URL);
+    searchUrl.searchParams.set('q', query);
+    searchUrl.searchParams.set('page', page);
+    searchUrl.searchParams.set('limit', PAGE_SIZE);
 
-    const hfHost = 'datasets-server.' + 'huggingface.co';
-    const searchUrl = `https://${hfHost}/search?${params.toString()}`;
-
-    const response = await fetch(searchUrl, {
+    const response = await fetch(searchUrl.toString(), {
       method: 'GET',
-      headers: { 'Accept': 'application/json' },
+      headers: {
+        'Accept': 'application/json',
+        'csb-preview-token': 'bypass'
+      },
       signal: signal
     });
 
@@ -117,20 +114,19 @@
     }
 
     const data = await response.json();
-    const rows = data.rows || [];
-    const totalMatches = typeof data.num_rows_total === 'number' ? data.num_rows_total : rows.length;
+    const rows = data.results || [];
+    const hasMore = Boolean(data.has_more);
 
     const records = [];
-    for (const item of rows) {
-      const r = item.row || {};
+    for (const r of rows) {
       const title = (r.title ? String(r.title).trim() : '') || (r.site_name ? String(r.site_name).trim() : '');
-      const url = r.site_url ? String(r.site_url).trim() : '';
+      const url = (r.site_url ? String(r.site_url).trim() : '') || (r.url ? String(r.url).trim() : '');
       if (title || url) {
         records.push({ title, url });
       }
     }
 
-    const resultPayload = { records, totalMatches };
+    const resultPayload = { records, hasMore };
     try {
       sessionStorage.setItem(cacheKey, JSON.stringify(resultPayload));
     } catch (_) {}
@@ -139,8 +135,8 @@
   }
 
   function updateLoadMoreButton() {
-    const hasMore = loadedCount > 0 && loadedCount < totalServerResults;
-    loadMoreButton.style.display = hasMore ? 'block' : 'none';
+    const showButton = loadedCount > 0 && hasMoreResults;
+    loadMoreButton.style.display = showButton ? 'block' : 'none';
     loadMoreButton.disabled = isFetching;
     loadMoreButton.textContent = isFetching ? 'Loading…' : 'Load more';
   }
@@ -201,8 +197,9 @@
     const query = searchInput.value.trim();
     if (!query) {
       if (abortController) abortController.abort();
+      currentPage = 1;
       loadedCount = 0;
-      totalServerResults = 0;
+      hasMoreResults = false;
       renderBatch([], false);
       setStatus('Enter a search term and press Enter.');
       return;
@@ -212,8 +209,11 @@
 
     if (!append) {
       if (abortController) abortController.abort();
+      currentPage = 1;
       loadedCount = 0;
-      totalServerResults = 0;
+      hasMoreResults = false;
+    } else {
+      currentPage++;
     }
 
     abortController = new AbortController();
@@ -222,31 +222,32 @@
 
     setStatus(append ? 'Loading more results…' : 'Searching database…');
     try {
-      const { records, totalMatches } = await searchHuggingFaceDirect(
+      const { records, hasMore } = await searchCustomApi(
         query,
-        loadedCount,
+        currentPage,
         abortController.signal
       );
 
       loadedCount += records.length;
-      totalServerResults = totalMatches;
+      hasMoreResults = hasMore;
 
       isFetching = false;
       renderBatch(records, append);
 
       setStatus(
-        totalServerResults === 0
+        loadedCount === 0
           ? 'No matching results found.'
-          : `Showing ${loadedCount.toLocaleString()} of ${totalServerResults.toLocaleString()} matching result${totalServerResults === 1 ? '' : 's'}.`
+          : `Showing ${loadedCount.toLocaleString()} result${loadedCount === 1 ? '' : 's'}${hasMoreResults ? ' (more available)' : ''}.`
       );
     } catch (error) {
       if (error.name === 'AbortError') return;
       isFetching = false;
       if (!append) {
         loadedCount = 0;
-        totalServerResults = 0;
+        hasMoreResults = false;
         renderBatch([], false);
       } else {
+        currentPage--;
         updateLoadMoreButton();
       }
       setStatus('Search failed: ' + (error.message || String(error)), true);
